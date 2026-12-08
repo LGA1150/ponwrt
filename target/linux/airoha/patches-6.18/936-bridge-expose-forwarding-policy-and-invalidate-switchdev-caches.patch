@@ -1,0 +1,365 @@
+Subject: [PATCH] bridge: expose forwarding policy and invalidate switchdev caches
+
+Resolve VLAN forwarding state, ingress PVID and egress tagging in the
+bridge switchdev code. Notify cache consumers of software-only FDB and
+per-VLAN state changes. Invalidate port flags before filtering them for
+hardware capabilities. Handle deferred STP and vetoed VLAN deletions
+at switchdev dispatch.
+
+Notify consumers when a bridge enters promiscuous mode or a netdevice
+packet hook is installed. Use a static key while there are consumers.
+
+OpenAI Codex assisted with implementation and testing.
+
+---
+ include/linux/if_bridge.h    | 12 +++++++++++
+ include/net/switchdev.h      | 26 ++++++++++++++++++++++++
+ include/net/tcx.h            |  3 +++
+ net/bridge/br_fdb.c          | 10 +++++++--
+ net/bridge/br_switchdev.c    | 48 +++++++++++++++++++++++++++++++++++++++++++-
+ net/bridge/br_vlan_options.c |  2 ++
+ net/core/dev.c               |  5 +++++
+ net/netfilter/core.c         |  3 +++
+ net/switchdev/Kconfig        |  4 ++++
+ net/switchdev/switchdev.c    | 33 +++++++++++++++++++++++++++++-
+ 10 files changed, 142 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
+index 56b76fb..e873f65 100644
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -173,6 +173,18 @@ static inline int br_mst_get_state(const struct net_device *dev, u16 msti,
+ }
+ #endif
+ 
++#if IS_REACHABLE(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE) && \
++	IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING)
++bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++			      struct bridge_vlan_info *info);
++#else
++static inline bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++					    struct bridge_vlan_info *info)
++{
++	return false;
++}
++#endif
++
+ #if IS_ENABLED(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_NET_SWITCHDEV)
+ struct net_device *br_switchdev_fdb_find_port(const struct net_device *br_dev,
+ 					      const unsigned char *addr,
+diff --git a/include/net/switchdev.h b/include/net/switchdev.h
+index 8346b0d..dee56a7 100644
+--- a/include/net/switchdev.h
++++ b/include/net/switchdev.h
+@@ -230,6 +230,7 @@ enum switchdev_notifier_type {
+ 	SWITCHDEV_BRPORT_OFFLOADED,
+ 	SWITCHDEV_BRPORT_UNOFFLOADED,
+ 	SWITCHDEV_BRPORT_REPLAY,
++	SWITCHDEV_BRPORT_CHANGED, /* Atomic. Quiesce cached unicast forwarding. */
+ };
+ 
+ struct switchdev_notifier_info {
+@@ -525,4 +526,29 @@ switchdev_handle_port_attr_set(struct net_device *dev,
+ }
+ #endif
+ 
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++DECLARE_STATIC_KEY_FALSE(switchdev_fwd_cache_key);
++int switchdev_fwd_cache_register(struct notifier_block *nb);
++void switchdev_fwd_cache_unregister(struct notifier_block *nb);
++#endif
++
++static inline bool switchdev_fwd_cache_active(void)
++{
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++	return static_branch_unlikely(&switchdev_fwd_cache_key);
++#else
++	return false;
++#endif
++}
++
++/* Called after publishing a forwarding change, before returning to its caller. */
++static inline void switchdev_fwd_cache_invalidate(struct net_device *dev)
++{
++	if (switchdev_fwd_cache_active()) {
++		struct switchdev_notifier_info info = {};
++
++		call_switchdev_notifiers(SWITCHDEV_BRPORT_CHANGED, dev, &info, NULL);
++	}
++}
++
+ #endif /* _LINUX_SWITCHDEV_H_ */
+diff --git a/include/net/tcx.h b/include/net/tcx.h
+index 23a61af..8de320e 100644
+--- a/include/net/tcx.h
++++ b/include/net/tcx.h
+@@ -7,6 +7,7 @@
+ #include <linux/bpf_mprog.h>
+ 
+ #include <net/sch_generic.h>
++#include <net/switchdev.h>
+ 
+ struct mini_Qdisc;
+ 
+@@ -62,6 +63,8 @@ tcx_entry_update(struct net_device *dev, struct bpf_mprog_entry *entry,
+ 		rcu_assign_pointer(dev->tcx_ingress, entry);
+ 	else
+ 		rcu_assign_pointer(dev->tcx_egress, entry);
++	if (entry)
++		switchdev_fwd_cache_invalidate(dev);
+ }
+ 
+ static inline struct bpf_mprog_entry *
+diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
+index fe85c8f..5aa55b1 100644
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -184,6 +184,8 @@ static void fdb_notify(struct net_bridge *br,
+ 
+ 	if (swdev_notify)
+ 		br_switchdev_fdb_notify(br, fdb, type);
++	else
++		switchdev_fwd_cache_invalidate(br->dev);
+ 
+ 	skb = nlmsg_new(fdb_nlmsg_size(), GFP_ATOMIC);
+ 	if (skb == NULL)
+@@ -1045,8 +1047,10 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags))) {
+ 				set_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
+ 				if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED,
+-						       &fdb->flags))
++						       &fdb->flags)) {
+ 					atomic_dec(&br->fdb_n_learned);
++					fdb_modified = true;
++				}
+ 			}
+ 			if (unlikely(fdb_modified)) {
+ 				trace_br_fdb_update(br, source, addr, vid, flags);
+@@ -1228,8 +1232,10 @@ static int fdb_add_entry(struct net_bridge *br, struct net_bridge_port *source,
+ 		}
+ 
+ 		set_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
+-		if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED, &fdb->flags))
++		if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED, &fdb->flags)) {
+ 			atomic_dec(&br->fdb_n_learned);
++			modified = true;
++		}
+ 	}
+ 
+ 	if (fdb_to_nud(br, fdb) != state) {
+diff --git a/net/bridge/br_switchdev.c b/net/bridge/br_switchdev.c
+index fe27bd6..6f779d8 100644
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -91,6 +91,11 @@ int br_switchdev_set_port_flag(struct net_bridge_port *p,
+ 	};
+ 	int err;
+ 
++	/* RTNL serializes cache admission with all port flags, including those
++	 * that have no hardware attribute.
++	 */
++	if (mask)
++		switchdev_fwd_cache_invalidate(p->dev);
+ 	mask &= BR_PORT_FLAGS_HW_OFFLOAD;
+ 	if (!mask)
+ 		return 0;
+@@ -203,8 +208,10 @@ br_switchdev_fdb_notify(struct net_bridge *br,
+ {
+ 	struct switchdev_notifier_fdb_info item;
+ 
+-	if (!br_switchdev_fdb_notifies(fdb))
++	if (!br_switchdev_fdb_notifies(fdb)) {
++		switchdev_fwd_cache_invalidate(br->dev);
+ 		return;
++	}
+ 
+ 	br_switchdev_fdb_populate(br, &item, fdb, NULL);
+ 
+@@ -220,6 +227,45 @@ br_switchdev_fdb_notify(struct net_bridge *br,
+ 	}
+ }
+ 
++#if defined(CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE) && defined(CONFIG_BRIDGE_VLAN_FILTERING)
++/**
++ * br_vlan_get_fwd_info_rcu - look up a port VLAN for cached forwarding
++ * @dev: bridge port
++ * @vid: bridge VLAN ID, or zero to classify an ingress frame by its PVID
++ * @info: resolved VLAN ID and port VLAN flags
++ *
++ * Return true when the port VLAN is forwarding. The caller must hold RCU.
++ */
++bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++			      struct bridge_vlan_info *info)
++{
++	struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_vlan *v;
++	u16 pvid;
++
++	if (!p || !br_opt_get(p->br, BROPT_VLAN_ENABLED))
++		return false;
++
++	vg = nbp_vlan_group_rcu(p);
++	pvid = br_get_pvid(vg);
++	if (!vid) {
++		if (!pvid || br_vlan_get_pvid_state(vg) != BR_STATE_FORWARDING)
++			return false;
++		vid = pvid;
++	}
++
++	v = br_vlan_find(vg, vid);
++	if (!v || br_vlan_get_state(v) != BR_STATE_FORWARDING)
++		return false;
++
++	info->vid = vid;
++	info->flags = br_vlan_flags(v, pvid);
++	return true;
++}
++EXPORT_SYMBOL_GPL(br_vlan_get_fwd_info_rcu);
++#endif
++
+ int br_switchdev_port_vlan_add(struct net_device *dev, u16 vid, u16 flags,
+ 			       bool changed, struct netlink_ext_ack *extack)
+ {
+diff --git a/net/bridge/br_vlan_options.c b/net/bridge/br_vlan_options.c
+index 4a736e0..ea77c6f 100644
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -5,6 +5,7 @@
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <net/ip_tunnels.h>
++#include <net/switchdev.h>
+ 
+ #include "br_private.h"
+ #include "br_private_tunnel.h"
+@@ -123,6 +124,7 @@ static int br_vlan_modify_state(struct net_bridge_vlan_group *vg,
+ 		br_vlan_set_pvid_state(vg, state);
+ 
+ 	br_vlan_set_state(v, state);
++	switchdev_fwd_cache_invalidate(br->dev);
+ 	*changed = true;
+ 
+ 	return 0;
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 559ef6d..d52e7dd 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -112,6 +112,7 @@
+ #include <net/checksum.h>
+ #include <net/xfrm.h>
+ #include <net/tcx.h>
++#include <net/switchdev.h>
+ #include <linux/highmem.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -9552,6 +9553,8 @@ static int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
+ 		}
+ 
+ 		dev_change_rx_flags(dev, IFF_PROMISC);
++		if ((flags & IFF_PROMISC) && netif_is_bridge_master(dev))
++			switchdev_fwd_cache_invalidate(dev);
+ 	}
+ 	if (notify) {
+ 		/* The ops lock is only required to ensure consistent locking
+@@ -10471,6 +10474,8 @@ static int dev_xdp_attach(struct net_device *dev, struct netlink_ext_ack *extack
+ 		dev_xdp_set_link(dev, mode, link);
+ 	else
+ 		dev_xdp_set_prog(dev, mode, new_prog);
++	if (new_prog)
++		switchdev_fwd_cache_invalidate(dev);
+ 	if (cur_prog)
+ 		bpf_prog_put(cur_prog);
+ 
+diff --git a/net/netfilter/core.c b/net/netfilter/core.c
+index b40e2d5..0cde5c4 100644
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -25,6 +25,7 @@
+ #include <net/net_namespace.h>
+ #include <net/netfilter/nf_queue.h>
+ #include <net/sock.h>
++#include <net/switchdev.h>
+ 
+ #include "nf_internals.h"
+ 
+@@ -434,6 +435,8 @@ static int __nf_register_net_hook(struct net *net, int pf,
+ 	if (!IS_ERR(new_hooks)) {
+ 		hooks_validate(new_hooks);
+ 		rcu_assign_pointer(*pp, new_hooks);
++		if (nf_ingress_hook(reg, pf) || nf_egress_hook(reg, pf))
++			switchdev_fwd_cache_invalidate(reg->dev);
+ 	}
+ 
+ 	mutex_unlock(&nf_hook_mutex);
+diff --git a/net/switchdev/Kconfig b/net/switchdev/Kconfig
+index 18a2d98..2a8e95b 100644
+--- a/net/switchdev/Kconfig
++++ b/net/switchdev/Kconfig
+@@ -12,3 +12,7 @@ config NET_SWITCHDEV
+ 	  meaning of the word "switch". This include devices supporting L2/L3 but
+ 	  also various flow offloading chips, including switches embedded into
+ 	  SR-IOV NICs.
++
++config BRIDGE_SWITCHDEV_FWD_CACHE
++	bool
++	depends on NET_SWITCHDEV
+diff --git a/net/switchdev/switchdev.c b/net/switchdev/switchdev.c
+index 4d5fbac..2f74b26 100644
+--- a/net/switchdev/switchdev.c
++++ b/net/switchdev/switchdev.c
+@@ -198,8 +198,13 @@ int switchdev_port_attr_set(struct net_device *dev,
+ 			    const struct switchdev_attr *attr,
+ 			    struct netlink_ext_ack *extack)
+ {
+-	if (attr->flags & SWITCHDEV_F_DEFER)
++	if (attr->flags & SWITCHDEV_F_DEFER) {
++		/* The bridge has already published its new port state. */
++		if (attr->id == SWITCHDEV_ATTR_ID_PORT_STP_STATE &&
++		    attr->u.stp_state != BR_STATE_FORWARDING)
++			switchdev_fwd_cache_invalidate(dev);
+ 		return switchdev_port_attr_set_defer(dev, attr);
++	}
+ 	ASSERT_RTNL();
+ 	return switchdev_port_attr_set_now(dev, attr, extack);
+ }
+@@ -234,6 +239,10 @@ static int switchdev_port_obj_notify(enum switchdev_notifier_type nt,
+ 	};
+ 
+ 	rc = call_switchdev_blocking_notifiers(nt, dev, &obj_info.info, extack);
++	/* A veto can skip cache listeners after the bridge cleared its PVID. */
++	if ((rc & NOTIFY_STOP_MASK) && nt == SWITCHDEV_PORT_OBJ_DEL &&
++	    obj->id == SWITCHDEV_OBJ_ID_PORT_VLAN)
++		switchdev_fwd_cache_invalidate(dev);
+ 	err = notifier_to_errno(rc);
+ 	if (err) {
+ 		WARN_ON(!obj_info.handled);
+@@ -516,6 +525,28 @@ int call_switchdev_notifiers(unsigned long val, struct net_device *dev,
+ }
+ EXPORT_SYMBOL_GPL(call_switchdev_notifiers);
+ 
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++struct static_key_false switchdev_fwd_cache_key = STATIC_KEY_FALSE_INIT;
++EXPORT_SYMBOL_GPL(switchdev_fwd_cache_key);
++
++int switchdev_fwd_cache_register(struct notifier_block *nb)
++{
++	int err = register_switchdev_notifier(nb);
++
++	if (!err)
++		static_branch_inc(&switchdev_fwd_cache_key);
++	return err;
++}
++EXPORT_SYMBOL_GPL(switchdev_fwd_cache_register);
++
++void switchdev_fwd_cache_unregister(struct notifier_block *nb)
++{
++	unregister_switchdev_notifier(nb);
++	static_branch_dec(&switchdev_fwd_cache_key);
++}
++EXPORT_SYMBOL_GPL(switchdev_fwd_cache_unregister);
++#endif
++
+ int register_switchdev_blocking_notifier(struct notifier_block *nb)
+ {
+ 	struct raw_notifier_head *chain = &switchdev_blocking_notif_chain;
